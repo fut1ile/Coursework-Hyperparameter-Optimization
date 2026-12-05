@@ -1,0 +1,19 @@
+{
+  "error_rate": 0.04949999999999999,
+  "accuracy": 0.9505,
+  "training_time": 6.359267499996349,
+  "num_parameters": 118282,
+  "hyperparameters": {
+    "num_layers": 2,
+    "hidden_size": 128,
+    "learning_rate": 0.0017,
+    "batch_size": 64,
+    "dropout": 0.15,
+    "epochs": 1
+  },
+  "seed": 42,
+  "split_seed": 42,
+  "train_size": 50000,
+  "validation_size": 10000,
+  "device": "cpu"
+}
