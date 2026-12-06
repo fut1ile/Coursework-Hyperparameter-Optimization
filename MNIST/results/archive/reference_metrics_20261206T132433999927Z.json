@@ -1,0 +1,14 @@
+{
+  "e0": 0.024599999999999955,
+  "T0": 45.23903470003279,
+  "N0": 118282.0,
+  "epochs": 8,
+  "seed": 42,
+  "device": "cpu",
+  "library_versions": {
+    "python": "3.11.0",
+    "torch": "2.15.0+cpu",
+    "torchvision": "0.29.2+cpu",
+    "numpy": "2.4.6"
+  }
+}

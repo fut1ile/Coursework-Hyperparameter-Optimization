@@ -1,6 +1,6 @@
 {
   "e0": 0.024599999999999955,
-  "T0": 45.23903470003279,
+  "T0": 55.019256399998994,
   "N0": 118282.0,
   "epochs": 8,
   "seed": 42,
@@ -10,5 +10,47 @@
     "torch": "2.15.0+cpu",
     "torchvision": "0.29.2+cpu",
     "numpy": "2.4.6"
-  }
+  },
+  "cpu_threads": 6,
+  "interop_threads": 6,
+  "training_settings": {
+    "num_layers": 2,
+    "hidden_size": 128,
+    "learning_rate": 0.001,
+    "batch_size": 64,
+    "dropout": 0.2,
+    "optimizer": "Adam",
+    "loss": "CrossEntropyLoss",
+    "split_seed": 42,
+    "train_size": 50000,
+    "validation_size": 10000,
+    "deterministic_algorithms": true,
+    "cudnn_benchmark": false,
+    "cudnn_deterministic": true,
+    "os": "Windows-10-10.0.26300-SP0",
+    "cpu_name": "Intel64 Family 6 Model 151 Stepping 5, GenuineIntel",
+    "logical_cpus": 12,
+    "device_name": "CPU",
+    "cuda_version": null
+  },
+  "runs": [
+    {
+      "error_rate": 0.024599999999999955,
+      "accuracy": 0.9754,
+      "training_time": 55.019256399998994,
+      "num_parameters": 118282
+    },
+    {
+      "error_rate": 0.024599999999999955,
+      "accuracy": 0.9754,
+      "training_time": 55.49377259999892,
+      "num_parameters": 118282
+    },
+    {
+      "error_rate": 0.024599999999999955,
+      "accuracy": 0.9754,
+      "training_time": 48.866844799998944,
+      "num_parameters": 118282
+    }
+  ]
 }

@@ -6,12 +6,16 @@ import argparse
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import product
 import json
 import math
 from numbers import Real
+import os
 from pathlib import Path
 import platform
+from statistics import mean, median
+from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import TypedDict
 
@@ -21,11 +25,18 @@ import torchvision
 
 if __package__:
     from . import mnist_model as mnist
+    from .optimization.profiles import PROFILES, RESEARCH, SMOKE_SUBSET_VERSION, load_smoke_data
 else:
     import mnist_model as mnist
+    from optimization.profiles import PROFILES, RESEARCH, SMOKE_SUBSET_VERSION, load_smoke_data
 
 
-REFERENCE_PATH = mnist.BASE_DIR / "results" / "reference_metrics.json"
+REFERENCE_PATH = RESEARCH.reference_path
+CALIBRATION_RUNS = 3
+BASELINE_EPOCHS = 8
+BASELINE_SEED = 42
+CALIBRATION_CPU_THREADS = 6
+CALIBRATION_INTEROP_THREADS = 6
 CONTINUOUS_BOUNDS = MappingProxyType({
     "learning_rate": mnist.LEARNING_RATE_BOUNDS,
     "dropout": mnist.DROPOUT_BOUNDS,
@@ -89,6 +100,18 @@ def library_versions() -> dict[str, str]:
     }
 
 
+def _configure_cpu_threads(intra_op: int, inter_op: int) -> None:
+    if torch.get_num_interop_threads() != inter_op:
+        try:
+            torch.set_num_interop_threads(inter_op)
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"Calibration requires {inter_op} inter-op threads. "
+                "Start a fresh Python process and configure the evaluator before running PyTorch work."
+            ) from error
+    torch.set_num_threads(intra_op)
+
+
 @dataclass(frozen=True)
 class ReferenceMetrics:
     """An immutable snapshot of the calibration constants and its context."""
@@ -100,6 +123,11 @@ class ReferenceMetrics:
     seed: int
     device: str
     library_versions: Mapping[str, str]
+    cpu_threads: int | None = None
+    interop_threads: int | None = None
+    training_settings: Mapping[str, str | int | float | bool | None] | None = None
+    runs: tuple[Mapping[str, int | float], ...] = ()
+    profile: str = "research"
 
     def __post_init__(self) -> None:
         for name in ("e0", "T0", "N0"):
@@ -119,6 +147,35 @@ class ReferenceMetrics:
         ):
             raise ValueError("Calibration must include Python, torch, torchvision and numpy versions.")
         object.__setattr__(self, "library_versions", MappingProxyType(dict(self.library_versions)))
+        if (self.cpu_threads is None) != (self.interop_threads is None):
+            raise ValueError("Calibration must specify both intra-op and inter-op thread counts.")
+        for name in ("cpu_threads", "interop_threads"):
+            count = getattr(self, name)
+            if count is not None and (type(count) is not int or count < 1):
+                raise ValueError(f"{name} must be a positive integer.")
+        if self.training_settings is not None:
+            settings = MappingProxyType(dict(self.training_settings))
+            object.__setattr__(self, "training_settings", settings)
+        object.__setattr__(self, "runs", tuple(MappingProxyType(dict(run)) for run in self.runs))
+        if self.profile not in PROFILES:
+            raise ValueError(f"Unknown calibration profile: {self.profile}.")
+        settings = self.training_settings or {}
+        if self.profile == "smoke":
+            expected = {
+                "train_size": PROFILES["smoke"].train_size, "validation_size": mnist.VALIDATION_SIZE,
+                "split_seed": mnist.SPLIT_SEED, "subset_seed": mnist.SPLIT_SEED,
+                "subset_version": SMOKE_SUBSET_VERSION,
+            }
+            if self.epochs != PROFILES["smoke"].epochs or self.seed != BASELINE_SEED or any(
+                settings.get(key) != value for key, value in expected.items()
+            ):
+                raise ValueError("Incompatible Smoke calibration: epochs, seed or subset metadata differs.")
+        elif settings.get("train_size", RESEARCH.train_size) != RESEARCH.train_size or "subset_version" in settings:
+            raise ValueError("Incompatible Research calibration: unexpected training subset.")
+
+    def check_profile(self, profile: str) -> None:
+        if self.profile != profile:
+            raise ValueError(f"Incompatible calibration profile: file is {self.profile!r}, requested {profile!r}.")
 
     def check_compatibility(self, epochs: int, device: str) -> None:
         if self.epochs != epochs or self.device != device:
@@ -128,6 +185,14 @@ class ReferenceMetrics:
                 f"requested epochs={epochs}, device={device}. "
                 "Use matching experiment settings or a separately calibrated reference file."
             )
+
+    def check_cpu_threads(self) -> None:
+        if self.cpu_threads is None:
+            return  # Early calibration files don't contain thread settings.
+        actual = torch.get_num_threads(), torch.get_num_interop_threads()
+        expected = self.cpu_threads, self.interop_threads
+        if actual != expected:
+            raise ValueError(f"Incompatible calibration: CPU threads {actual}, expected {expected} (intra-op, inter-op).")
 
 
 def save_reference_metrics(
@@ -142,7 +207,14 @@ def save_reference_metrics(
         "seed": reference.seed,
         "device": reference.device,
         "library_versions": dict(reference.library_versions),
+        "profile": reference.profile,
     }
+    if reference.cpu_threads is not None:
+        payload.update(cpu_threads=reference.cpu_threads, interop_threads=reference.interop_threads)
+    if reference.training_settings is not None:
+        payload["training_settings"] = dict(reference.training_settings)
+    if reference.runs:
+        payload["runs"] = [dict(run) for run in reference.runs]
     serialized = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,19 +236,86 @@ def load_reference_metrics(path: str | Path = REFERENCE_PATH) -> ReferenceMetric
         raise ValueError("Invalid reference metrics file: missing or unexpected fields.") from error
 
 
-def calibrate_reference(path: str | Path = REFERENCE_PATH) -> ReferenceMetrics:
-    """Train the fixed baseline for 8 epochs with seed 42, then save once."""
-    path = Path(path)
+def _archive_reference(path: Path, contents: bytes) -> Path:
+    directory = path.parent / "archive"
+    directory.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = directory / f"{path.stem}_{timestamp}{path.suffix}"
+    with backup.open("xb") as handle:
+        handle.write(contents)
+    return backup
+
+
+def calibrate_reference(
+    path: str | Path | None = None, *, replace: bool = False, profile: str = "research",
+) -> ReferenceMetrics:
+    """Train three new baseline models and publish only a complete calibration."""
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown calibration profile: {profile}.")
+    training = PROFILES[profile]
+    path = Path(path) if path is not None else training.reference_path
+    if any(path.resolve() == other.reference_path.resolve() for name, other in PROFILES.items() if name != profile):
+        raise ValueError("The output path is reserved for a different calibration profile.")
+    previous = None
     if path.exists():
-        raise FileExistsError(f"Calibration already exists: {path}. Choose a new --output path.")
+        if not replace:
+            raise FileExistsError(f"Calibration already exists: {path}. Use --replace or choose a new --output path.")
+        load_reference_metrics(path).check_profile(profile)
+        previous = path.read_bytes()
+        backup = _archive_reference(path, previous)
+        print(f"Previous calibration archived at: {backup}", flush=True)
+
+    _configure_cpu_threads(CALIBRATION_CPU_THREADS, CALIBRATION_INTEROP_THREADS)
     device = current_device()
-    metrics = mnist.objective_function(**BASELINE_HYPERPARAMETERS, epochs=8, seed=42)
+    runs = []
+    for index in range(1, CALIBRATION_RUNS + 1):
+        print(f"Calibration run {index}/{CALIBRATION_RUNS} on {device}", flush=True)
+        options = {"data_loader": load_smoke_data} if profile == "smoke" else {}
+        metrics = mnist.objective_function(**BASELINE_HYPERPARAMETERS, epochs=training.epochs,
+                                           seed=BASELINE_SEED, **options)
+        runs.append(metrics)
+        print(f"  error_rate={metrics['error_rate']:.6f}, training_time={metrics['training_time']:.3f}s", flush=True)
+
+    parameters = runs[0]["num_parameters"]
+    if any(run["num_parameters"] != parameters for run in runs):
+        raise ValueError("Baseline parameter count changed between calibration runs.")
     reference = ReferenceMetrics(
-        e0=metrics["error_rate"], T0=metrics["training_time"], N0=metrics["num_parameters"],
-        epochs=8, seed=42, device=device, library_versions=library_versions(),
+        e0=mean(_finite_nonnegative("error_rate", run["error_rate"]) for run in runs),
+        T0=median(_finite_nonnegative("training_time", run["training_time"], positive=True) for run in runs),
+        N0=parameters, epochs=training.epochs, seed=BASELINE_SEED, device=device, profile=profile,
+        library_versions=library_versions(),
+        cpu_threads=CALIBRATION_CPU_THREADS, interop_threads=CALIBRATION_INTEROP_THREADS,
+        training_settings={
+            **BASELINE_HYPERPARAMETERS,
+            "optimizer": "Adam",
+            "loss": "CrossEntropyLoss",
+            "split_seed": mnist.SPLIT_SEED,
+            "train_size": training.train_size,
+            "validation_size": mnist.VALIDATION_SIZE,
+            **({"subset_seed": mnist.SPLIT_SEED, "subset_version": SMOKE_SUBSET_VERSION}
+               if profile == "smoke" else {}),
+            "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+            "cudnn_benchmark": torch.backends.cudnn.benchmark,
+            "cudnn_deterministic": torch.backends.cudnn.deterministic,
+            "os": platform.platform(),
+            "cpu_name": platform.processor() or platform.machine(),
+            "logical_cpus": os.cpu_count(),
+            "device_name": torch.cuda.get_device_name(device) if device.startswith("cuda:") else "CPU",
+            "cuda_version": torch.version.cuda,
+        },
+        runs=tuple(runs),
     )
-    reference.check_compatibility(8, current_device())
-    save_reference_metrics(reference, path)
+    reference.check_compatibility(training.epochs, current_device())
+    reference.check_cpu_threads()
+    if previous is None:
+        save_reference_metrics(reference, path)
+    else:
+        with TemporaryDirectory(dir=path.parent) as temp_dir:
+            pending = Path(temp_dir) / path.name
+            save_reference_metrics(reference, pending)
+            if path.read_bytes() != previous:
+                raise FileExistsError(f"Calibration changed during training: {path}.")
+            pending.replace(path)
     return reference
 
 
@@ -197,18 +336,23 @@ class ObjectiveEvaluator:
         self,
         reference_path: str | Path = REFERENCE_PATH,
         *,
-        epochs: int = 8,
+        epochs: int = BASELINE_EPOCHS,
         seed: int = 42,
         use_cache: bool = True,
+        profile: str = "research",
     ) -> None:
         mnist.validate_hyperparameters(**BASELINE_HYPERPARAMETERS, epochs=epochs, seed=seed)
         if not isinstance(use_cache, bool):
             raise ValueError("use_cache must be a bool.")
         self._reference = load_reference_metrics(reference_path)
+        self._reference.check_profile(profile)
         self._reference.check_compatibility(epochs, current_device())
+        if self._reference.cpu_threads is not None and self._reference.interop_threads is not None:
+            _configure_cpu_threads(self._reference.cpu_threads, self._reference.interop_threads)
         self._epochs = int(epochs)
         self._seed = int(seed)
         self._use_cache = use_cache
+        self._profile = profile
         self._num_trainings = 0
         self._cache: dict[tuple[int, int, str, int, str], EvaluationResult] = {}
 
@@ -240,6 +384,7 @@ class ObjectiveEvaluator:
             num_layers, hidden_size, learning_rate, batch_size, dropout, self.epochs, self.seed
         )
         self.reference.check_compatibility(self.epochs, current_device())
+        self.reference.check_cpu_threads()
         # Preserve every binary64 bit; normalize signed zero only (0.0 == -0.0).
         learning_rate = float(learning_rate)
         dropout = float(dropout) if dropout != 0 else 0.0
@@ -251,7 +396,8 @@ class ObjectiveEvaluator:
         if self._use_cache and key in self._cache:
             return deepcopy(self._cache[key])
 
-        metrics = mnist.objective_function(**parameters, epochs=self.epochs, seed=self.seed)
+        options = {"data_loader": load_smoke_data} if self._profile == "smoke" else {}
+        metrics = mnist.objective_function(**parameters, epochs=self.epochs, seed=self.seed, **options)
         self._num_trainings += 1
         q = calculate_q(
             metrics["error_rate"], metrics["training_time"], metrics["num_parameters"],
@@ -266,13 +412,15 @@ class ObjectiveEvaluator:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Calibrate the fixed MNIST objective reference.")
     parser.add_argument("command", choices=("calibrate",))
-    parser.add_argument("--output", type=Path, default=REFERENCE_PATH)
+    parser.add_argument("--profile", choices=tuple(PROFILES), default="research")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--replace", action="store_true", help="Archive the existing calibration and replace it on success.")
     args = parser.parse_args()
     try:
-        reference = calibrate_reference(args.output)
-    except (ValueError, FileExistsError) as error:
+        reference = calibrate_reference(args.output, replace=args.replace, profile=args.profile)
+    except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))
-    print(f"Calibration saved to: {args.output}")
+    print(f"Calibration saved to: {args.output or PROFILES[args.profile].reference_path}")
     print(f"e0={reference.e0}, T0={reference.T0}, N0={reference.N0}")
 
 

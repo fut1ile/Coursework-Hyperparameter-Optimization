@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from functools import lru_cache
 import json
 import math
@@ -259,6 +260,8 @@ def objective_function(
     dropout: float,
     epochs: int = 8,
     seed: int = 42,
+    *,
+    data_loader: Callable[[], tuple[Subset, Subset]] | None = None,
 ) -> ObjectiveResult:
     """Evaluate f1=error_rate, f2=training_time, f3=num_parameters separately.
 
@@ -269,7 +272,7 @@ def objective_function(
         num_layers, hidden_size, learning_rate, batch_size, dropout, epochs, seed
     )
     set_seed(seed)
-    train_dataset, validation_dataset = load_data()
+    train_dataset, validation_dataset = (data_loader or load_data)()
     train_loader, validation_loader = create_data_loaders(
         train_dataset, validation_dataset, batch_size, seed
     )

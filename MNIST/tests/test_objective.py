@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from MNIST import mnist_model as mnist
 from MNIST import objective as obj
@@ -129,20 +129,59 @@ class ReferenceTests(unittest.TestCase):
             train.assert_not_called()
         self.assertEqual(self.path.read_bytes(), original)
 
-    def test_calibration_uses_fixed_baseline(self) -> None:
+    def test_calibration_trains_three_times_and_aggregates_metrics(self) -> None:
+        runs = [
+            METRICS | {"error_rate": 0.02, "training_time": 30.0},
+            METRICS | {"error_rate": 0.05, "training_time": 18.0},
+            METRICS | {"error_rate": 0.03, "training_time": 20.0},
+        ]
         with patch.object(obj, "current_device", return_value="cpu"), \
-                patch.object(obj.mnist, "objective_function", return_value=METRICS) as train:
+                patch.object(obj.mnist, "objective_function", side_effect=runs) as train, \
+                patch("sys.stdout", io.StringIO()):
             actual = obj.calibrate_reference(self.path)
-        train.assert_called_once_with(num_layers=2, hidden_size=128, learning_rate=0.001,
-                                      batch_size=64, dropout=0.2, epochs=8, seed=42)
-        self.assertEqual(actual.e0, METRICS["error_rate"])
-        self.assertEqual(actual.T0, METRICS["training_time"])
-        self.assertEqual(actual.N0, METRICS["num_parameters"])
+        expected_call = call(num_layers=2, hidden_size=128, learning_rate=0.001,
+                             batch_size=64, dropout=0.2, epochs=8, seed=42)
+        self.assertEqual(train.call_args_list, [expected_call] * 3)
+        self.assertAlmostEqual(actual.e0, 0.10 / 3)
+        self.assertEqual(actual.T0, 20.0)
+        self.assertEqual(actual.N0, 100)
+        self.assertEqual(actual.runs, tuple(runs))
+        self.assertEqual(actual.cpu_threads, obj.CALIBRATION_CPU_THREADS)
+        self.assertEqual(actual.interop_threads, obj.CALIBRATION_INTEROP_THREADS)
         self.assertEqual(obj.load_reference_metrics(self.path), actual)
+
+    def test_explicit_replacement_archives_original_before_training(self) -> None:
+        obj.save_reference_metrics(reference(), self.path)
+        original = self.path.read_bytes()
+
+        def verify_archive(**kwargs):
+            backups = list((self.path.parent / "archive").glob("reference_metrics_*.json"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), original)
+            self.assertEqual(self.path.read_bytes(), original)
+            return METRICS
+
+        with patch.object(obj, "current_device", return_value="cpu"), \
+                patch.object(obj.mnist, "objective_function", side_effect=verify_archive), \
+                patch("sys.stdout", io.StringIO()):
+            actual = obj.calibrate_reference(self.path, replace=True)
+        self.assertEqual(obj.load_reference_metrics(self.path), actual)
+        self.assertNotEqual(self.path.read_bytes(), original)
+
+    def test_failed_recalibration_leaves_active_constants(self) -> None:
+        obj.save_reference_metrics(reference(), self.path)
+        original = self.path.read_bytes()
+        with patch.object(obj, "current_device", return_value="cpu"), \
+                patch.object(obj.mnist, "objective_function", side_effect=[METRICS, RuntimeError("Training failed")]), \
+                patch("sys.stdout", io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Training failed"):
+                obj.calibrate_reference(self.path, replace=True)
+        self.assertEqual(self.path.read_bytes(), original)
 
     def test_nonpositive_calibration_is_not_saved(self) -> None:
         with patch.object(obj, "current_device", return_value="cpu"), \
-                patch.object(obj.mnist, "objective_function", return_value=METRICS | {"error_rate": 0}):
+                patch.object(obj.mnist, "objective_function", return_value=METRICS | {"error_rate": 0}), \
+                patch("sys.stdout", io.StringIO()):
             with self.assertRaises(ValueError):
                 obj.calibrate_reference(self.path)
         self.assertFalse(self.path.exists())
@@ -254,6 +293,20 @@ class EvaluatorTests(unittest.TestCase):
         self.device.return_value = "cuda:0"
         with self.assertRaisesRegex(ValueError, "Incompatible calibration"):
             evaluator.evaluate(**CONFIG)
+        self.assertEqual(evaluator.num_trainings, 1)
+
+    def test_evaluator_configures_and_checks_reference_threads(self) -> None:
+        path = self.path.with_name("reference_with_threads.json")
+        obj.save_reference_metrics(reference(cpu_threads=4, interop_threads=2), path)
+        with patch.object(obj, "_configure_cpu_threads") as configure, \
+                patch.object(obj.torch, "get_num_threads", return_value=4) as threads, \
+                patch.object(obj.torch, "get_num_interop_threads", return_value=2):
+            evaluator = obj.ObjectiveEvaluator(path)
+            configure.assert_called_once_with(4, 2)
+            evaluator.evaluate(**CONFIG)
+            threads.return_value = 8
+            with self.assertRaisesRegex(ValueError, "CPU threads"):
+                evaluator.evaluate(**CONFIG)
         self.assertEqual(evaluator.num_trainings, 1)
 
     def test_invalid_candidate_does_not_train(self) -> None:
